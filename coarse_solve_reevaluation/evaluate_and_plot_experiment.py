@@ -356,9 +356,11 @@ def calibrate_enhancement_factor(u_fine, base_surf_f, gps_df: pd.DataFrame):
     }
 
 
-def run_transient_temperatures(mesh_fine, u_fine, T_steady, e_scale: float):
-    """Run 150-yr transient temperature (2 K linear warming, 15 x 10 yr Backward Euler, geo_flux=0.04)
-    both with advection (E * u) and without advection (u = 0), matching fig2_v3.ipynb.
+def run_transient_temperatures(mesh_fine, u_fine, T_steady, e_scale: float, geo_flux_val: float = 0.05):
+    """Run 150-yr transient temperature (2 K linear warming, 15 x 10 yr Backward Euler)
+    at a uniform basal geothermal heat flux (default 50 mW m^-2, matching Methods),
+    comparing advective (E * u) against a true purely conductive control (u = 0,
+    initialized from its own conductive steady state at the same basal heat flux).
     """
     V = T_steady.function_space()
     _, _, z = SpatialCoordinate(mesh_fine)
@@ -368,14 +370,26 @@ def run_transient_temperatures(mesh_fine, u_fine, T_steady, e_scale: float):
 
     dt = Constant(10.0 * SPY)
     n_steps = 15
-    geo_flux = Constant(0.04)
+    geo_flux = Constant(geo_flux_val)
     T_mean = Constant(T_SURFACE_MEAN)
     T_surf_expr = T_mean - (z - Constant(2000.0)) * Constant(T_LAPSE_RATE)
     bc_top = DirichletBC(V, T_surf_expr, "top")
+    sp = {"ksp_type": "preonly", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}
+
+    def solve_steady_init(with_advection: bool):
+        T_init = Function(V, name="T_steady_init")
+        F_st = Constant(K_THERM) * inner(grad(T_init), grad(phi)) * dX - geo_flux * phi * dSb
+        if with_advection:
+            u_scaled = Constant(e_scale) * u_fine
+            F_st += Constant(RHO * CP) * inner(u_scaled, grad(T_init)) * phi * dX
+        T_mean.assign(T_SURFACE_MEAN)
+        fd.solve(F_st == 0, T_init, bcs=[bc_top], solver_parameters=sp)
+        return T_init
 
     def integrate(with_advection: bool):
-        T_curr = T_steady.copy(deepcopy=True)
-        T_prev = T_steady.copy(deepcopy=True)
+        T_init = solve_steady_init(with_advection=with_advection)
+        T_curr = T_init.copy(deepcopy=True)
+        T_prev = T_init.copy(deepcopy=True)
         T_trial = Function(V)
         F_mass = Constant(RHO * CP) * ((T_trial - T_prev) / dt) * phi * dX
         F_diff = Constant(K_THERM) * inner(grad(T_trial), grad(phi)) * dX
@@ -387,15 +401,9 @@ def run_transient_temperatures(mesh_fine, u_fine, T_steady, e_scale: float):
             F = F_mass + F_diff + F_adv + F_geo
         else:
             F = F_mass + F_diff + F_geo
-        for step in range(n_steps):
-            # Matching fig2_v3.ipynb: t = ts[step] = step * 10 yr, warming = (t / 150) * 2 K
+        for step in range(1, n_steps + 1):
             T_mean.assign(T_SURFACE_MEAN + (step / float(n_steps)) * 2.0)
-            fd.solve(
-                F == 0,
-                T_trial,
-                bcs=[bc_top],
-                solver_parameters={"ksp_type": "preonly", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"},
-            )
+            fd.solve(F == 0, T_trial, bcs=[bc_top], solver_parameters=sp)
             T_prev.assign(T_trial)
             T_curr.assign(T_trial)
         return T_curr

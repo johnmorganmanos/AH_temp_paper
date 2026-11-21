@@ -90,8 +90,8 @@ A_0 = 3.5e-25               # Pa^-3 s^-1 at 263 K (Cuffey & Paterson, 2010)
 N_GLEN = 3.0
 Q_ACT = 6.0e4               # J mol^-1
 R_GAS = 8.31446261815324    # J mol^-1 K^-1
-GEO_FLUX_INIT = 0.05        # W m^-2 (model_runner.py initial thermal solve)
-GEO_FLUX_COUPLED = 0.06     # W m^-2 (AH_temp_funcs.py viscosity_updater_3d)
+GEO_FLUX_INIT = 0.05        # W m^-2 (Methods stated basal geothermal heat flux)
+GEO_FLUX_COUPLED = 0.05     # W m^-2 (uniform 50 mW m^-2 across initial & coupled solves; pass --geo-flux-coupled 0.06 for legacy)
 T_SURFACE_MEAN = -33.0      # deg C at 2000 m
 T_LAPSE_RATE = 0.01         # deg C m^-1
 EPS_FLOOR_SQ = 1.0e-60      # (s^-1)^2, 34+ orders below physical strain rates; prevents 0**(-2/3)
@@ -344,6 +344,8 @@ def run_thermomechanical_solve(
     use_nullspace: bool = False,
     nitsche_gamma: float = 100.0,
     icntl14: int = 120,
+    geo_flux_init: float = GEO_FLUX_INIT,
+    geo_flux_coupled: float = GEO_FLUX_COUPLED,
     label: str = "model",
 ):
     """Run initial Newtonian Stokes solve, optional steady T + coupled Glen viscosity iterations."""
@@ -353,7 +355,10 @@ def run_thermomechanical_solve(
     Y = V_u * V_p
     V_T = FunctionSpace(mesh, "CG", 1)
 
-    log(f"[{label}] Y.dim={Y.dim():,}, V_T.dim={V_T.dim():,}, lateral={lateral_mode}, glen={glen}")
+    log(
+        f"[{label}] Y.dim={Y.dim():,}, V_T.dim={V_T.dim():,}, lateral={lateral_mode}, "
+        f"glen={glen}, q_init={geo_flux_init*1e3:.1f} mW/m^2, q_coupled={geo_flux_coupled*1e3:.1f} mW/m^2"
+    )
 
     # Step 1: Initial Newtonian Stokes solve
     t0 = time.time()
@@ -366,7 +371,7 @@ def run_thermomechanical_solve(
 
     # Initial steady temperature solve (always compute so even Newtonian coarse has T diagnostic)
     u_curr, _ = fd.split(flow)
-    T = solve_steady_temperature(mesh, V_T, u_curr, GEO_FLUX_INIT)
+    T = solve_steady_temperature(mesh, V_T, u_curr, geo_flux_init)
 
     abs_residuals = []
     rel_residuals = []
@@ -406,7 +411,7 @@ def run_thermomechanical_solve(
 
             # Solve steady temperature with new velocity
             u_new, _ = fd.split(flow)
-            T = solve_steady_temperature(mesh, V_T, u_new, GEO_FLUX_COUPLED)
+            T = solve_steady_temperature(mesh, V_T, u_new, geo_flux_coupled)
 
             # Compute global MPI-consistent mean nodal absolute viscosity update (matching AH_temp_funcs.py)
             diff_mu = Function(V_T)
@@ -462,6 +467,8 @@ def run_thermomechanical_solve(
         "lateral_mode": lateral_mode,
         "glen": glen,
         "thermal_advection_form": "strong",
+        "geo_flux_init_W_m2": float(geo_flux_init),
+        "geo_flux_coupled_W_m2": float(geo_flux_coupled),
         "max_it": max_it if glen else 0,
         "wall_seconds": float(time.time() - t_start),
         "div_u_rel_l2": float(div_l2 / grad_l2),
@@ -519,6 +526,8 @@ def main():
     parser.add_argument("--coarse-max-it", type=int, default=MAX_IT)
     parser.add_argument("--fine-max-it", type=int, default=MAX_IT)
     parser.add_argument("--nitsche-gamma", type=float, default=100.0)
+    parser.add_argument("--geo-flux-init", type=float, default=GEO_FLUX_INIT)
+    parser.add_argument("--geo-flux-coupled", type=float, default=GEO_FLUX_COUPLED)
     parser.add_argument("--force", action="store_true", help="Re-run even if run_diagnostics.json or .in_progress exists")
     args = parser.parse_args()
 
@@ -593,6 +602,8 @@ def _run_experiment(args):
         use_nullspace=use_ns_coarse,
         nitsche_gamma=args.nitsche_gamma,
         icntl14=120,
+        geo_flux_init=args.geo_flux_init,
+        geo_flux_coupled=args.geo_flux_coupled,
         label=f"{exp_name}:coarse",
     )
 
@@ -614,6 +625,8 @@ def _run_experiment(args):
         max_it=args.fine_max_it,
         use_nullspace=True,  # exact match to model_runner.py
         icntl14=140,
+        geo_flux_init=args.geo_flux_init,
+        geo_flux_coupled=args.geo_flux_coupled,
         label=f"{exp_name}:fine",
     )
 
